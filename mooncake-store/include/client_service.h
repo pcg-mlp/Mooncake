@@ -234,10 +234,28 @@ class Client {
         const std::vector<ObjectKey>& keys,
         std::vector<std::vector<Slice>>& batched_slices,
         const ReplicateConfig& config);
+    /**
+     * @brief PutEnd 前入库摘要核对规格：指定 value 内摘要偏移/长度及 key 内 hex hash 偏移/长度。
+     */
+    struct ValueVerifySpec {
+        uint64_t value_offset = 0;  // 远端 value 缓冲中摘要起始偏移
+        uint32_t value_len = 0;     // 摘要字节长度（通常 32B）
+        uint64_t key_offset = 0;    // key 字符串中 hex hash 起始偏移
+        uint32_t key_len = 0;       // hex hash 十六进制长度（偶数，<= value_len * 2）
+    };
     std::vector<tl::expected<void, ErrorCode>> BatchPut(
         const std::vector<ObjectKey>& keys,
         std::vector<std::vector<Slice>>& batched_slices,
         const ReplicateConfig& config, const WriteBufferStager& stager);
+    /**
+     * @brief 带入库校验的 BatchPut 重载：verify 非空时在 PutEnd 前回读核对摘要（不通过则 Revoke），
+     *        PutEnd 成功后异步前先核对 Master 副本描述符是否一致（异常仅告警不改判成功结果）。
+     */
+    std::vector<tl::expected<void, ErrorCode>> BatchPut(
+        const std::vector<ObjectKey>& keys,
+        std::vector<std::vector<Slice>>& batched_slices,
+        const ReplicateConfig& config, const WriteBufferStager& stager,
+        const ValueVerifySpec* verify);
 
     /**
      * @brief Write slices into a memory replica at an object-byte offset.
@@ -910,8 +928,22 @@ class Client {
         const std::vector<const std::vector<Slice>*>& slice_lists,
         const std::vector<DistributedFSDescriptor>& descriptors);
 
+    // PutEnd 前回读远端内存副本的摘要并与 key 校验；失败标错走 fail-closed Revoke。
+    void VerifyBatchPutBeforeFinalize(std::vector<PutOperation>& ops,
+                                      const ValueVerifySpec& verify);
+    // PutEnd 成功后用独立小超时查 Master 副本列表并核对与写入时一致；异常仅打 ERROR 不改 op 结果。
+    void VerifyBatchPutReplicasAfterFinalize(const std::vector<PutOperation>& ops);
+    // 懒初始化并在 Client 生命周期内复用注册给 TransferEngine 的回读 scratch 池。
+    bool InitVerifyScratchPool();
+    // 从 scratch 池借用若干连续 4KB chunk 供并发批次独立回读。
+    bool AcquireVerifyScratchChunks(size_t chunk_count,
+                                    std::vector<size_t>& out_chunk_indices);
+    // 归还本次回读借用的 scratch chunk。
+    void ReleaseVerifyScratchChunks(const std::vector<size_t>& chunk_indices);
+
     std::vector<tl::expected<void, ErrorCode>> BatchWriteWhenPreferSameNode(
-        std::vector<PutOperation>& ops, bool is_upsert);
+        std::vector<PutOperation>& ops, bool is_upsert,
+        const ValueVerifySpec* verify = nullptr);
     std::vector<tl::expected<void, ErrorCode>> BatchGetWhenPreferSameNode(
         const std::vector<std::string>& object_keys,
         const std::vector<QueryResult>& query_results,
@@ -1074,6 +1106,17 @@ class Client {
     // Frequency admission: only cache keys whose CMS count >= threshold
     std::unique_ptr<CountMinSketch> admission_sketch_;
     uint8_t admission_threshold_ = 2;
+
+    // 用于 PutEnd 前 RDMA 摘要回读的已注册宿主机 scratch 池
+    // （2 MiB -> 512 个 4096B chunk -> 32,768 个 64B 槽位）。
+    static constexpr size_t kVerifyScratchPoolBytes = 2ULL * 1024 * 1024;
+    static constexpr size_t kVerifyScratchChunkBytes = 4096;
+    static constexpr size_t kVerifyScratchSlotBytes = 64;
+    static constexpr int64_t kPostEndVerifyRpcTimeoutMs = 1000;  // PutEnd 后副本核对独立 RPC 超时上限(ms)
+    std::mutex verify_scratch_mu_;
+    void* verify_scratch_base_ = nullptr;
+    bool verify_scratch_registered_ = false;
+    std::vector<size_t> verify_scratch_free_chunks_;
 };
 
 }  // namespace mooncake
