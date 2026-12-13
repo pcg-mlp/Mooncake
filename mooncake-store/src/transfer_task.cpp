@@ -152,6 +152,20 @@ static void nvmf_io_complete(void* ctx, const struct spdk_nvme_cpl* cpl) {
 #endif
 namespace mooncake {
 
+namespace {
+thread_local int64_t g_transfer_timeout_ms = 0;
+constexpr int64_t kDefaultTransferTimeoutMs = 60 * 1000;
+}  // namespace
+
+void SetTransferTimeoutMs(int64_t timeout_ms) {
+    g_transfer_timeout_ms = timeout_ms;
+}
+
+int64_t GetTransferTimeoutMs() {
+    return g_transfer_timeout_ms > 0 ? g_transfer_timeout_ms
+                                     : kDefaultTransferTimeoutMs;
+}
+
 #ifdef USE_NOF
 SpdkNofQos::SpdkNofQos(uint32_t block_size) {
     int block_size_int = static_cast<int>(block_size);
@@ -829,8 +843,8 @@ void TransferEngineOperationState::wait_for_completion() {
         return;
     }
 
-    // 60 seconds
-    constexpr int64_t timeout_milliseconds = 60 * 1000;
+    // 默认 60s；调用方可通过 SetTransferTimeoutMs() 设置单次操作预算。
+    const int64_t timeout_milliseconds = GetTransferTimeoutMs();
 
 #ifdef USE_EVENT_DRIVEN_COMPLETION
     VLOG(1) << "Waiting for transfer engine completion for batch " << batch_id_;

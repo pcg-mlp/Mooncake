@@ -27,6 +27,16 @@
 namespace mooncake {
 
 /**
+ * @brief 设置本线程的传输完成超时（毫秒），<=0 表示恢复内置默认（60s）。
+ *
+ * 供需要「单次 get/put 操作级预算」的调用方使用：每次 BatchGet/BatchPut 前
+ * 用当前剩余预算调用一次，超时后该次传输以 TRANSFER_FAIL 结束，不会阻塞到
+ * 内置的 60s 硬超时。线程本地，不影响其它调用线程。
+ */
+void SetTransferTimeoutMs(int64_t timeout_ms);
+int64_t GetTransferTimeoutMs();
+
+/**
  * @brief Transfer strategy enumeration
  */
 enum class TransferStrategy {
