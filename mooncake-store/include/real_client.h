@@ -5,6 +5,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
+#include <sys/mman.h>
 #include <functional>
 #include <map>
 #include <memory>
@@ -887,6 +888,16 @@ class RealClient : public PyClient {
         }
     };
 
+    // 非 hugetlb 的段改为匿名 mmap 分配，必须用 munmap 释放；size 是实际映射长度。
+    struct MmapSegmentDeleter {
+        size_t size = 0;
+        void operator()(void *ptr) const {
+            if (ptr && size > 0) {
+                munmap(ptr, size);
+            }
+        }
+    };
+
     struct HugepageSegmentDeleter {
         size_t size = 0;
         void operator()(void *ptr) const {
@@ -938,6 +949,7 @@ class RealClient : public PyClient {
     std::vector<std::unique_ptr<void, HugepageSegmentDeleter>>
         hugepage_segment_ptrs_;
     std::vector<std::unique_ptr<void, SegmentDeleter>> segment_ptrs_;
+    std::vector<std::unique_ptr<void, MmapSegmentDeleter>> mmap_segment_ptrs_;
     std::vector<std::unique_ptr<void, AscendSegmentDeleter>>
         ascend_segment_ptrs_;
     std::vector<std::unique_ptr<void, UbSegmentDeleter>> ub_segment_ptrs_;
