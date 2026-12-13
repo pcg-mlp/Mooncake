@@ -854,7 +854,18 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
         return Status::InvalidArgument(
             "Mismatched addresses and sizes in registerLocalMemory" LOC_MARK);
     }
-    auto transports = getSupportedTransports(options.type);
+    auto transport_type = options.type;
+    // P800 device memory is staged by TCP. Do not hand it to host or
+    // GPUDirect registration in the other transports.
+    if (Platform::getLoader().type() == "kunlun" &&
+        std::any_of(addr_list.begin(), addr_list.end(), [](void* addr) {
+            return Platform::getLoader().getMemoryType(addr) == MTYPE_KUNLUN;
+        })) {
+        if (transport_type != UNSPEC && transport_type != TCP)
+            return Status::InvalidArgument("Kunlun device buffers require TCP");
+        transport_type = TCP;
+    }
+    auto transports = getSupportedTransports(transport_type);
     if (transports.empty()) {
         return Status::InvalidArgument(
             "No available transport for registerLocalMemory" LOC_MARK);
@@ -1309,7 +1320,8 @@ static bool isGpuType(MemoryType t) {
     // Treating it as a "gpu type" makes the capability checks route its
     // device<->host hop to TpuTransport (gpu_to_dram / dram_to_gpu) while
     // leaving gpu_to_gpu unsatisfiable, which forces host-DRAM staging.
-    return t == MTYPE_CUDA || t == MTYPE_ROCM || t == MTYPE_TPU;
+    return t == MTYPE_CUDA || t == MTYPE_ROCM || t == MTYPE_TPU ||
+           t == MTYPE_KUNLUN;
 }
 
 static bool checkAvailability(const std::shared_ptr<Transport>& xport,
@@ -1338,6 +1350,7 @@ static MemoryType getTypeEnum(const std::string& type) {
     if (type == "npu") return MTYPE_CUDA;
     if (isAmdGpuLocationType(type)) return MTYPE_ROCM;
     if (type == "tpu") return MTYPE_TPU;
+    if (type == "kunlun") return MTYPE_KUNLUN;
     return MTYPE_UNKNOWN;
 }
 
@@ -1398,6 +1411,9 @@ SelectionResult TransferEngineImpl::getTransportType(const Request& request,
                 auto remote_mtype =
                     getTypeEnum(LocationParser(entry->location).type());
                 for (auto type : entry->transports) {
+                    if ((local_mtype == MTYPE_KUNLUN ||
+                         remote_mtype == MTYPE_KUNLUN) && type != TCP)
+                        continue;
                     // NVLINK/SHM are same-machine only; TPU is a
                     // local-stage-only executor and must never carry a remote
                     // hop.

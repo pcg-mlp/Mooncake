@@ -23,6 +23,14 @@ else()
   message(STATUS "CUDA: Disabled")
 endif()
 
+if(KLLM_KUNLUN_XRE)
+  target_compile_definitions(tent_interface INTERFACE KLLM_USE_KUNLUN)
+  target_include_directories(tent_interface INTERFACE "${KLLM_KUNLUN_XRE}/include")
+  target_link_libraries(tent_interface INTERFACE
+    "${KLLM_KUNLUN_XRE}/so/libxpurt.so"
+    "${KLLM_KUNLUN_XRE}/so/libcudart.so")
+endif()
+
 # ROCm / HIP
 if(USE_HIP)
   list(APPEND CMAKE_PREFIX_PATH "/opt/rocm/lib/cmake")

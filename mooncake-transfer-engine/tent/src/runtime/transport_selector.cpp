@@ -376,6 +376,9 @@ bool TransportSelector::matchesMemoryPattern(const std::string& pattern,
             break;
         case MTYPE_ROCM:
             return isAmdGpuLocationType(pattern);
+        case MTYPE_KUNLUN:
+            type_str = "kunlun";
+            break;
         case MTYPE_TPU:
             type_str = "tpu";
             break;
@@ -468,6 +471,10 @@ bool TransportSelector::isTransportAvailable(
         return false;
     }
 
+    if ((context.local_memory_type == MTYPE_KUNLUN ||
+         context.remote_memory_type == MTYPE_KUNLUN) && type != TCP)
+        return false;
+
     // Special constraints
     if ((type == NVLINK || type == SHM || type == TPU) &&
         !context.same_machine) {
@@ -483,7 +490,8 @@ bool TransportSelector::isTransportAvailable(
     // dram_to_gpu); it never satisfies gpu_to_gpu, so cross-node TPU traffic is
     // always staged through host DRAM.
     auto is_gpu = [](MemoryType t) {
-        return t == MTYPE_CUDA || t == MTYPE_ROCM || t == MTYPE_TPU;
+        return t == MTYPE_CUDA || t == MTYPE_ROCM || t == MTYPE_TPU ||
+               t == MTYPE_KUNLUN;
     };
 
     // For file segments, check file-specific capabilities (original logic)
