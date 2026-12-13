@@ -1,5 +1,7 @@
 #include "master_service.h"
 
+#include "rpc_diag.h"
+
 #include <algorithm>
 #include <array>
 #include <algorithm>
@@ -7423,6 +7425,49 @@ size_t MasterService::GetKeyCount() const {
 
 auto MasterService::Ping(const UUID& client_id)
     -> tl::expected<PingResponse, ErrorCode> {
+    // [GC-DIAG] 这个 handler 只做「查状态 + 入队」然后立刻返回，正常是微秒级。
+    // 两次 handler 之间若出现秒级空档，说明 ping 请求根本没被 RPC 线程处理
+    // （server 侧线程被大请求占满 / 进程卡住），而不是 client 没发。
+    // 这是区分「client 端心跳被饿」和「master 端处理不过来」的关键证据。
+    {
+        static std::atomic<int64_t> g_last_ping_entry_ms{0};
+        static const int64_t g_ping_entry_warn_ms = []() -> int64_t {
+            const char* v = std::getenv("MC_DIAG_PING_ENTRY_GAP_MS");
+            if (v == nullptr || v[0] == '\0') {
+                return 2000;
+            }
+            return std::strtoll(v, nullptr, 10);
+        }();
+        const int64_t now_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        const int64_t prev_ms = g_last_ping_entry_ms.exchange(
+            now_ms, std::memory_order_relaxed);
+        if (prev_ms != 0 && now_ms - prev_ms > g_ping_entry_warn_ms) {
+            LOG(WARNING) << "[GC-DIAG] ping handler starved: gap_ms="
+                         << (now_ms - prev_ms)
+                         << ", client_id=" << client_id;
+        }
+        // 逐 client 记录到达间隔：全局间隔会被其他 client 的 ping 掩盖，
+        // 只有 per-client 才能回答"master 到底有没有收到这个 client 的 ping"。
+        static std::mutex g_ping_gap_mu;
+        static std::unordered_map<
+            UUID, std::pair<int64_t, int64_t>, boost::hash<UUID>>
+            g_ping_gap;  // client -> {last_arrive_ms, total_arrivals}
+        {
+            std::lock_guard<std::mutex> lock(g_ping_gap_mu);
+            auto& slot = g_ping_gap[client_id];
+            if (slot.first != 0 && now_ms - slot.first > g_ping_entry_warn_ms) {
+                LOG(WARNING) << "[GC-DIAG] ping arrive gap: client_id="
+                             << client_id
+                             << ", gap_ms=" << (now_ms - slot.first)
+                             << ", arrivals_total=" << slot.second;
+            }
+            slot.first = now_ms;
+            ++slot.second;
+        }
+    }
     ClientStatus client_status;
     {
         std::shared_lock<std::shared_mutex> lock(client_mutex_);
@@ -11365,23 +11410,122 @@ void MasterService::ClientMonitorFunc() {
     std::unordered_map<UUID, std::chrono::steady_clock::time_point,
                        boost::hash<UUID>>
         client_ttl;
+    // [GC-DIAG] 诊断用：记录每个 client 最近一次被 master 处理 ping 的时刻，
+    // 以及监控循环上一轮的起始时间。用于区分「client 没发」和「master 没处理」。
+    std::unordered_map<UUID, std::chrono::steady_clock::time_point,
+                       boost::hash<UUID>>
+        client_last_ping;
+    auto last_loop_start = std::chrono::steady_clock::now();
+    // [GC-DIAG] 周期汇总的上一次打印时刻（毫秒）。
+    int64_t diag_last_summary_ms = 0;
     while (client_monitor_running_) {
         auto now = std::chrono::steady_clock::now();
 
+        // [GC-DIAG] 监控线程本身被拖慢会导致所有人的 ping 积压、集体过期。
+        const auto loop_gap_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                now - last_loop_start)
+                .count();
+        if (loop_gap_ms > 2000) {
+            LOG(WARNING) << "[GC-DIAG] client monitor loop stalled: gap_ms="
+                         << loop_gap_ms
+                         << ", tracked_clients=" << client_ttl.size();
+        }
+        last_loop_start = now;
+
         // Update the client ttl
         PodUUID pod_client_id;
+        size_t drained_pings = 0;
         while (client_ping_queue_.pop(pod_client_id)) {
             UUID client_id = {pod_client_id.first, pod_client_id.second};
             client_ttl[client_id] =
                 now + std::chrono::seconds(client_live_ttl_sec_);
+            client_last_ping[client_id] = now;
+            ++drained_pings;
+        }
+        if (drained_pings > 0 && drained_pings < client_ttl.size()) {
+            // 有 client 这一轮没发 ping（正常应每个 client 每轮都有）
+            VLOG(1) << "[GC-DIAG] drained_pings=" << drained_pings
+                    << ", tracked_clients=" << client_ttl.size();
+        }
+
+        // [GC-DIAG] 周期基线：正常情况下每个活着的 client 每秒都会入队一次 ping，
+        // max_idle_ms 应该在 1~2s。若它持续爬升而 client 侧 hb summary 显示
+        // ping 正常发出，就说明 ping 卡在 master 内部（RPC 线程或监控线程）。
+        {
+            static const int64_t diag_summary_sec = []() -> int64_t {
+                const char* v = std::getenv("MC_DIAG_SUMMARY_SEC");
+                if (v == nullptr || v[0] == '\0') {
+                    return 10;
+                }
+                return std::strtoll(v, nullptr, 10);
+            }();
+            const auto now_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    now.time_since_epoch())
+                    .count();
+            if (diag_summary_sec > 0 &&
+                now_ms - diag_last_summary_ms >= diag_summary_sec * 1000) {
+                int64_t max_idle_ms = 0;
+                for (const auto& kv : client_last_ping) {
+                    const auto idle_ms =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            now - kv.second)
+                            .count();
+                    if (idle_ms > max_idle_ms) {
+                        max_idle_ms = idle_ms;
+                    }
+                }
+                std::string idle_list;
+                for (const auto& kv : client_last_ping) {
+                    const auto idle_ms =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            now - kv.second)
+                            .count();
+                    idle_list += " " + std::to_string(kv.first.first) + "-" +
+                                 std::to_string(kv.first.second) + "=" +
+                                 std::to_string(idle_ms);
+                }
+                LOG(INFO) << "[GC-DIAG] master client summary: tracked_clients="
+                          << client_ttl.size()
+                          << ", drained_pings=" << drained_pings
+                          << ", max_idle_ms=" << max_idle_ms
+                          << ", client_live_ttl_sec="
+                          << client_live_ttl_sec_ << ", idle_ms{" << idle_list
+                          << " }"
+                          << ", rpc_inflight="
+                          << rpc_diag::Inflight().load()
+                          << ", rpc_inflight_max="
+                          << rpc_diag::InflightMax().load()
+                          << ", rpc_slow_handlers="
+                          << rpc_diag::SlowCount().load();
+                diag_last_summary_ms = now_ms;
+            }
         }
 
         // Find out expired clients
+        std::unordered_map<UUID, int64_t, boost::hash<UUID>> expired_idle_ms;
         std::vector<UUID> expired_clients;
         for (auto it = client_ttl.begin(); it != client_ttl.end();) {
             if (it->second < now) {
+                // [GC-DIAG] idle_ms = 距离 master 上次真正处理到该 client 的 ping
+                // 过去了多久。正常应 <= 1~2s；若是 10000ms 左右，说明 master
+                // 这段时间根本没从队列里拿到它的 ping。
+                auto lp_it = client_last_ping.find(it->first);
+                int64_t idle_ms = -1;
+                if (lp_it != client_last_ping.end()) {
+                    idle_ms =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            now - lp_it->second)
+                            .count();
+                    client_last_ping.erase(lp_it);
+                }
                 LOG(INFO) << "client_id=" << it->first
-                          << ", action=client_expired";
+                          << ", action=client_expired"
+                          << ", [GC-DIAG] idle_ms=" << idle_ms
+                          << ", client_live_ttl_sec=" << client_live_ttl_sec_
+                          << ", tracked_clients=" << client_ttl.size();
+                expired_idle_ms[it->first] = idle_ms;
                 expired_clients.push_back(it->first);
                 it = client_ttl.erase(it);
             } else {
@@ -11463,9 +11607,14 @@ void MasterService::ClientMonitorFunc() {
                 for (size_t i = 0; i < unmount_segments.size(); i++) {
                     segment_access.CommitUnmountSegment(
                         unmount_segments[i], client_ids[i], dec_capacities[i]);
+                    auto idle_it = expired_idle_ms.find(client_ids[i]);
                     LOG(INFO) << "client_id=" << client_ids[i]
                               << ", segment_name=" << segment_names[i]
-                              << ", action=unmount_expired_mem_segment";
+                              << ", action=unmount_expired_mem_segment"
+                              << ", [GC-DIAG] last_ping_age_ms="
+                              << (idle_it == expired_idle_ms.end()
+                                      ? -1
+                                      : idle_it->second);
                     // Clean up HTTP metadata if enabled
                     cleanupHttpMetadata(segment_names[i]);
                 }

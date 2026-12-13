@@ -1,5 +1,7 @@
 #include "rpc_service.h"
 
+#include "rpc_diag.h"
+
 #include <cstddef>
 #include <functional>
 #include <string_view>
@@ -119,6 +121,7 @@ tl::expected<bool, ErrorCode> WrappedMasterService::ExistKey(
 std::vector<tl::expected<bool, ErrorCode>> WrappedMasterService::BatchExistKey(
     const std::vector<std::string>& keys, const std::string& tenant_id) {
     ScopedVLogTimer timer(1, "BatchExistKey");
+    rpc_diag::RpcHandlerScope rpc_diag_scope("BatchExistKey");
     const size_t total_keys = keys.size();
     timer.LogRequest("keys_count=", total_keys);
     MasterMetricManager::instance().inc_batch_exist_key_requests(total_keys);
@@ -159,6 +162,7 @@ tl::expected<
     ErrorCode>
 WrappedMasterService::BatchQueryIp(const std::vector<UUID>& client_ids) {
     ScopedVLogTimer timer(1, "BatchQueryIp");
+    rpc_diag::RpcHandlerScope rpc_diag_scope("BatchQueryIp");
     const size_t total_client_ids = client_ids.size();
     timer.LogRequest("client_ids_count=", total_client_ids);
     MasterMetricManager::instance().inc_batch_query_ip_requests(
@@ -199,6 +203,7 @@ WrappedMasterService::BatchReplicaClear(
     const std::vector<std::string>& object_keys, const UUID& client_id,
     const std::string& segment_name) {
     ScopedVLogTimer timer(1, "BatchReplicaClear");
+    rpc_diag::RpcHandlerScope rpc_diag_scope("BatchReplicaClear");
     const size_t total_keys = object_keys.size();
     timer.LogRequest("object_keys_count=", total_keys,
                      ", client_id=", client_id,
@@ -285,6 +290,7 @@ std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
 WrappedMasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
                                           const std::string& tenant_id) {
     ScopedVLogTimer timer(1, "BatchGetReplicaList");
+    rpc_diag::RpcHandlerScope rpc_diag_scope("BatchGetReplicaList");
     const size_t total_keys = keys.size();
     timer.LogRequest("keys_count=", total_keys);
     MasterMetricManager::instance().inc_batch_get_replica_list_requests(
@@ -438,6 +444,7 @@ WrappedMasterService::BatchPutStart(const UUID& client_id,
                                     const ReplicateConfig& config,
                                     const std::string& tenant_id) {
     ScopedVLogTimer timer(1, "BatchPutStart");
+    rpc_diag::RpcHandlerScope rpc_diag_scope("BatchPutStart");
     const size_t total_keys = keys.size();
     timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys);
     MasterMetricManager::instance().inc_batch_put_start_requests(total_keys);
@@ -537,6 +544,7 @@ std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchPutEnd(
     const UUID& client_id, const std::vector<ObjectMeta>& object_metas,
     ReplicaType replica_type, const std::string& tenant_id) {
     ScopedVLogTimer timer(1, "BatchPutEnd");
+    rpc_diag::RpcHandlerScope rpc_diag_scope("BatchPutEnd");
     const size_t total_keys = object_metas.size();
     timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys);
     MasterMetricManager::instance().inc_batch_put_end_requests(total_keys);
@@ -577,6 +585,7 @@ std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchPutRevoke(
     const UUID& client_id, const std::vector<std::string>& keys,
     ReplicaType replica_type, const std::string& tenant_id) {
     ScopedVLogTimer timer(1, "BatchPutRevoke");
+    rpc_diag::RpcHandlerScope rpc_diag_scope("BatchPutRevoke");
     const size_t total_keys = keys.size();
     timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys);
     MasterMetricManager::instance().inc_batch_put_revoke_requests(total_keys);
@@ -694,6 +703,7 @@ WrappedMasterService::BatchUpsertStart(
     const std::vector<uint64_t>& slice_lengths, const ReplicateConfig& config,
     const std::string& tenant_id) {
     ScopedVLogTimer timer(1, "BatchUpsertStart");
+    rpc_diag::RpcHandlerScope rpc_diag_scope("BatchUpsertStart");
     const size_t total_keys = keys.size();
     timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys);
     MasterMetricManager::instance().inc_batch_put_start_requests(total_keys);
@@ -750,6 +760,7 @@ std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchUpsertEnd(
     const UUID& client_id, const std::vector<ObjectMeta>& object_metas,
     const std::string& tenant_id) {
     ScopedVLogTimer timer(1, "BatchUpsertEnd");
+    rpc_diag::RpcHandlerScope rpc_diag_scope("BatchUpsertEnd");
     const size_t total_keys = object_metas.size();
     timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys);
     MasterMetricManager::instance().inc_batch_put_end_requests(total_keys);
@@ -791,6 +802,7 @@ WrappedMasterService::BatchUpsertRevoke(const UUID& client_id,
                                         const std::vector<std::string>& keys,
                                         const std::string& tenant_id) {
     ScopedVLogTimer timer(1, "BatchUpsertRevoke");
+    rpc_diag::RpcHandlerScope rpc_diag_scope("BatchUpsertRevoke");
     const size_t total_keys = keys.size();
     timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys);
     MasterMetricManager::instance().inc_batch_put_revoke_requests(total_keys);
@@ -867,6 +879,7 @@ tl::expected<long, ErrorCode> WrappedMasterService::RemoveByRegex(
 
 long WrappedMasterService::RemoveAll(bool force, const std::string& tenant_id) {
     ScopedVLogTimer timer(1, "RemoveAll");
+    rpc_diag::RpcHandlerScope rpc_diag_scope("RemoveAll");
     timer.LogRequest("action=remove_all_objects, force=", force,
                      ", tenant_id=", tenant_id);
     MasterMetricManager::instance().inc_remove_all_requests();
@@ -897,6 +910,7 @@ std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchRemove(
     const std::vector<std::string>& keys, bool force,
     const std::string& tenant_id) {
     ScopedVLogTimer timer(1, "BatchRemove");
+    rpc_diag::RpcHandlerScope rpc_diag_scope("BatchRemove");
     const size_t total_keys = keys.size();
     timer.LogRequest("keys_count=", total_keys, ", force=", force);
     MasterMetricManager::instance().inc_remove_requests(total_keys);
@@ -1311,6 +1325,7 @@ WrappedMasterService::BatchEvictDiskReplica(
     const UUID& client_id, const std::vector<std::string>& keys,
     const std::string& tenant_id, ReplicaType replica_type) {
     ScopedVLogTimer timer(1, "BatchEvictDiskReplica");
+    rpc_diag::RpcHandlerScope rpc_diag_scope("BatchEvictDiskReplica");
     const size_t total_keys = keys.size();
     timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys,
                      ", tenant_id=", tenant_id,
@@ -1426,6 +1441,7 @@ tl::expected<void, ErrorCode> WrappedMasterService::MarkTaskToComplete(
 
 tl::expected<std::string, ErrorCode> WrappedMasterService::GetFsdir() {
     ScopedVLogTimer timer(1, "GetFsdir");
+    rpc_diag::RpcHandlerScope rpc_diag_scope("GetFsdir");
     timer.LogRequest("action=get_fsdir");
 
     auto result = master_service_.GetFsdir();
@@ -1437,6 +1453,7 @@ tl::expected<std::string, ErrorCode> WrappedMasterService::GetFsdir() {
 tl::expected<GetStorageConfigResponse, ErrorCode>
 WrappedMasterService::GetStorageConfig() {
     ScopedVLogTimer timer(1, "GetStorageConfig");
+    rpc_diag::RpcHandlerScope rpc_diag_scope("GetStorageConfig");
     timer.LogRequest("action=get_storage_config");
 
     auto result = master_service_.GetStorageConfig();
@@ -1448,6 +1465,20 @@ WrappedMasterService::GetStorageConfig() {
 tl::expected<PingResponse, ErrorCode> WrappedMasterService::Ping(
     const UUID& client_id) {
     ScopedVLogTimer timer(1, "Ping");
+    rpc_diag::RpcHandlerScope rpc_diag_scope("Ping");
+    // [GC-DIAG] 入口时刻（steady_clock，与客户端 sent_at_ms 同一时钟，
+    // 同一台机器上可直接相减得到"请求从发出到被 handler 拿到"的延迟）。
+    // 默认关闭，排查时设 MC_DIAG_PING_ENTRY_LOG=1。
+    const char* ping_entry_log = std::getenv("MC_DIAG_PING_ENTRY_LOG");
+    if (ping_entry_log != nullptr && ping_entry_log[0] != '\0' &&
+        ping_entry_log[0] != '0') {
+        const int64_t entry_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        LOG(INFO) << "[GC-DIAG] ping entry: client_id=" << client_id
+                  << ", entry_ms=" << entry_ms;
+    }
     timer.LogRequest("client_id=", client_id);
 
     MasterMetricManager::instance().inc_ping_requests();
@@ -1558,6 +1589,7 @@ WrappedMasterService::QuerySegmentForAdmin(const std::string& segment) {
 tl::expected<void, ErrorCode> WrappedMasterService::MountLocalDiskSegment(
     const UUID& client_id, bool enable_offloading) {
     ScopedVLogTimer timer(1, "MountLocalDiskSegment");
+    rpc_diag::RpcHandlerScope rpc_diag_scope("MountLocalDiskSegment");
     timer.LogRequest("action=mount_local_disk_segment");
     LOG(INFO) << "Mount local disk segment with client id is : " << client_id
               << ", enable offloading is: " << enable_offloading;
@@ -1571,6 +1603,7 @@ tl::expected<void, ErrorCode> WrappedMasterService::MountLocalDiskSegment(
 tl::expected<void, ErrorCode> WrappedMasterService::UnmountLocalDiskSegment(
     const UUID& client_id) {
     ScopedVLogTimer timer(1, "UnmountLocalDiskSegment");
+    rpc_diag::RpcHandlerScope rpc_diag_scope("UnmountLocalDiskSegment");
     timer.LogRequest("action=unmount_local_disk_segment");
     LOG(INFO) << "Unmount local disk segment with client id is : " << client_id;
     auto result = master_service_.UnmountLocalDiskSegment(client_id);
@@ -1583,6 +1616,7 @@ tl::expected<std::vector<OffloadTaskItem>, ErrorCode>
 WrappedMasterService::OffloadObjectHeartbeat(const UUID& client_id,
                                              bool enable_offloading) {
     ScopedVLogTimer timer(1, "OffloadObjectHeartbeat");
+    rpc_diag::RpcHandlerScope rpc_diag_scope("OffloadObjectHeartbeat");
     timer.LogRequest("action=offload_object_heartbeat");
     auto result =
         master_service_.OffloadObjectHeartbeat(client_id, enable_offloading);
@@ -1592,6 +1626,7 @@ WrappedMasterService::OffloadObjectHeartbeat(const UUID& client_id,
 tl::expected<bool, ErrorCode> WrappedMasterService::PollRemoveAll(
     const UUID& client_id) {
     ScopedVLogTimer timer(1, "PollRemoveAll");
+    rpc_diag::RpcHandlerScope rpc_diag_scope("PollRemoveAll");
     timer.LogRequest("client_id=", client_id);
     auto result = master_service_.PollRemoveAll(client_id);
     timer.LogResponse("should_remove_all=",
@@ -1602,6 +1637,7 @@ tl::expected<bool, ErrorCode> WrappedMasterService::PollRemoveAll(
 tl::expected<void, ErrorCode> WrappedMasterService::ReportSsdCapacity(
     const UUID& client_id, int64_t ssd_total_capacity_bytes) {
     ScopedVLogTimer timer(1, "ReportSsdCapacity");
+    rpc_diag::RpcHandlerScope rpc_diag_scope("ReportSsdCapacity");
     timer.LogRequest("client_id=", client_id,
                      ", ssd_total_capacity_bytes=", ssd_total_capacity_bytes);
     return master_service_.ReportSsdCapacity(client_id,
@@ -1612,6 +1648,7 @@ tl::expected<void, ErrorCode> WrappedMasterService::NotifyOffloadSuccess(
     const UUID& client_id, const std::vector<OffloadTaskItem>& tasks,
     const std::vector<StorageObjectMetadata>& metadatas) {
     ScopedVLogTimer timer(1, "NotifyOffloadSuccess");
+    rpc_diag::RpcHandlerScope rpc_diag_scope("NotifyOffloadSuccess");
     timer.LogRequest("action=notify_offload_success");
 
     for (const auto& task : tasks) {
@@ -1636,6 +1673,7 @@ tl::expected<void, ErrorCode> WrappedMasterService::NotifyOffloadSuccess(
 tl::expected<std::vector<PromotionTaskItem>, ErrorCode>
 WrappedMasterService::PromotionObjectHeartbeat(const UUID& client_id) {
     ScopedVLogTimer timer(1, "PromotionObjectHeartbeat");
+    rpc_diag::RpcHandlerScope rpc_diag_scope("PromotionObjectHeartbeat");
     timer.LogRequest("action=promotion_object_heartbeat");
     return master_service_.PromotionObjectHeartbeat(client_id);
 }
@@ -1645,6 +1683,7 @@ WrappedMasterService::PromotionAllocStart(
     const UUID& client_id, const std::string& key, const std::string& tenant_id,
     uint64_t size, const std::vector<std::string>& preferred_segments) {
     ScopedVLogTimer timer(1, "PromotionAllocStart");
+    rpc_diag::RpcHandlerScope rpc_diag_scope("PromotionAllocStart");
     timer.LogRequest("action=promotion_alloc_start");
     auto result = WithWriteTenant(
         tenant_id, master_service_.IsTenantQuotaEnabled(),
@@ -1660,6 +1699,7 @@ tl::expected<void, ErrorCode> WrappedMasterService::NotifyPromotionSuccess(
     const UUID& client_id, const std::string& key,
     const std::string& tenant_id) {
     ScopedVLogTimer timer(1, "NotifyPromotionSuccess");
+    rpc_diag::RpcHandlerScope rpc_diag_scope("NotifyPromotionSuccess");
     timer.LogRequest("action=notify_promotion_success");
     auto result = WithRequestTenant(
         master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
@@ -1676,6 +1716,7 @@ tl::expected<void, ErrorCode> WrappedMasterService::NotifyPromotionFailure(
     const UUID& client_id, const std::string& key,
     const std::string& tenant_id) {
     ScopedVLogTimer timer(1, "NotifyPromotionFailure");
+    rpc_diag::RpcHandlerScope rpc_diag_scope("NotifyPromotionFailure");
     timer.LogRequest("action=notify_promotion_failure");
     auto result = WithRequestTenant(
         master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)

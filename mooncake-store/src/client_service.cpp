@@ -15,6 +15,8 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
+#include <sys/syscall.h>
+#include <unistd.h>
 #include <iomanip>
 #include <limits>
 #ifdef USE_NOF
@@ -412,6 +414,9 @@ Client::Client(const std::string& local_hostname,
       master_client_(client_id_,
                      metrics_ ? &metrics_->master_client_metric : nullptr,
                      tenant_id),
+      heartbeat_client_(MasterClient::HeartbeatTag{}, client_id_,
+                        metrics_ ? &metrics_->master_client_metric : nullptr,
+                        tenant_id),
       local_hostname_(local_hostname),
       host_id_(ResolveMooncakeHostId(local_hostname)),
       metadata_connstring_(metadata_connstring),
@@ -680,6 +685,14 @@ ErrorCode Client::ConnectToMaster(const std::string& master_server_entry) {
         if (err != ErrorCode::OK) {
             return err;
         }
+        {
+            auto hb_err = heartbeat_client_.Connect(master_server_entry);
+            if (hb_err != ErrorCode::OK) {
+                LOG(WARNING) << "heartbeat channel connect failed: "
+                             << toString(hb_err)
+                             << ", will retry on ping failure";
+            }
+        }
         direct_master_address_ = master_server_entry;
         {
             std::lock_guard<std::mutex> lock(leader_switch_mutex_);
@@ -710,6 +723,13 @@ ErrorCode Client::SwitchLeader(const ha::MasterView& target_view) {
     if (err != ErrorCode::OK) {
         last_ping_success_.store(false);
         return err;
+    }
+    {
+        auto hb_err = heartbeat_client_.Connect(target_view.leader_address);
+        if (hb_err != ErrorCode::OK) {
+            LOG(WARNING) << "heartbeat channel connect failed: "
+                         << toString(hb_err) << ", will retry on ping failure";
+        }
     }
 
     current_master_view_ = target_view;
@@ -4962,7 +4982,81 @@ void Client::StorageHeartbeatThreadMain() {
     // thread
     std::future<void> remount_segment_future;
 
+    // [GC-DIAG] 心跳线程自身的节拍，用于判断是「ping 变慢」还是「线程被饿」。
+    // 只打异常阈值不够，还要有一条正常时的基线，才能把出事时段和平时对比；
+    // 阈值都可用环境变量覆盖，避免为了调阈值重新编译。
+    const auto diag_env_int = [](const char* name, int64_t def) -> int64_t {
+        const char* v = std::getenv(name);
+        if (v == nullptr || v[0] == '\0') {
+            return def;
+        }
+        return std::strtoll(v, nullptr, 10);
+    };
+    const auto diag_now_ms = []() -> int64_t {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    };
+    const int64_t diag_gap_warn_ms =
+        diag_env_int("MC_DIAG_HB_GAP_WARN_MS", 1500);
+    const int64_t diag_ping_warn_ms = diag_env_int("MC_DIAG_PING_WARN_MS", 300);
+    const int64_t diag_summary_sec = diag_env_int("MC_DIAG_SUMMARY_SEC", 30);
+    // [GC-DIAG] 心跳的墙钟预算：ylt 的 request_timeout 只做标记，不会打断
+    // 阻塞中的写/读，所以这里按实际耗时兜底判定。
+    const int64_t diag_ping_budget_ms =
+        diag_env_int("MC_HEARTBEAT_RPC_TIMEOUT_MS", 3000);
+    int64_t diag_window_start_ms = diag_now_ms();
+    int64_t diag_last_success_ms = diag_now_ms();
+    // [GC-DIAG] 心跳线程号 + 上一次发起 ping 的时刻，用于给出
+    // "谁发的、什么时候发的、离上一次隔了多久、这次卡在哪"。
+    const int64_t diag_hb_tid =
+        static_cast<int64_t>(::syscall(SYS_gettid));
+    int64_t diag_prev_send_ms = 0;
+    int64_t diag_max_gap_ms = 0;
+    int64_t diag_max_rtt_ms = 0;
+    uint64_t diag_pings = 0;
+    uint64_t diag_fails = 0;
+
+    auto hb_last_loop = std::chrono::steady_clock::now();
     while (storage_heartbeat_running_.load()) {
+        {
+            const int64_t now_ms = diag_now_ms();
+            if (diag_summary_sec > 0 &&
+                now_ms - diag_window_start_ms >= diag_summary_sec * 1000) {
+                LOG(INFO) << "[GC-DIAG] hb summary: client=" << local_hostname_
+                          << ", cid=" << getClientId().first << "-"
+                          << getClientId().second
+                          << ", tid=" << diag_hb_tid
+                          << ", window_s=" << diag_summary_sec
+                          << ", pings=" << diag_pings
+                          << ", fails=" << diag_fails
+                          << ", max_rtt_ms=" << diag_max_rtt_ms
+                          << ", max_gap_ms=" << diag_max_gap_ms
+                          << ", since_last_ok_ms="
+                          << (now_ms - diag_last_success_ms);
+                diag_window_start_ms = now_ms;
+                diag_pings = 0;
+                diag_fails = 0;
+                diag_max_rtt_ms = 0;
+                diag_max_gap_ms = 0;
+            }
+        }
+        {
+            const auto hb_now = std::chrono::steady_clock::now();
+            const auto gap_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    hb_now - hb_last_loop)
+                    .count();
+            if (gap_ms > diag_max_gap_ms) {
+                diag_max_gap_ms = gap_ms;
+            }
+            if (gap_ms > diag_gap_warn_ms) {
+                LOG(WARNING)
+                    << "[GC-DIAG] heartbeat loop stalled: gap_ms=" << gap_ms
+                    << ", client=" << local_hostname_;
+            }
+            hb_last_loop = hb_now;
+        }
         // Join the remount segment thread if it is ready
         if (remount_segment_future.valid() &&
             remount_segment_future.wait_for(std::chrono::seconds(0)) ==
@@ -4971,11 +5065,66 @@ void Client::StorageHeartbeatThreadMain() {
         }
 
         // Ping master
-        auto ping_result = master_client_.Ping();
-        if (ping_result) {
+        // [GC-DIAG] Ping 本身是同步 RPC。若它被阻塞（例如共用 RPC 通道排队），
+        // 心跳就会错过 TTL，master 端把 client 判死。
+        const auto ping_t0 = std::chrono::steady_clock::now();
+        const int64_t diag_send_ms = diag_now_ms();
+        const int64_t diag_send_interval_ms =
+            diag_prev_send_ms == 0 ? -1 : diag_send_ms - diag_prev_send_ms;
+        diag_prev_send_ms = diag_send_ms;
+        // [GC-DIAG] 走心跳专用通道（独立 io_context + 独立连接池 + 3s 超时）
+        auto ping_result = heartbeat_client_.Ping();
+        const auto ping_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - ping_t0)
+                                 .count();
+        ++diag_pings;
+        if (ping_ms > diag_max_rtt_ms) {
+            diag_max_rtt_ms = ping_ms;
+        }
+        const bool ping_over_budget = ping_ms > diag_ping_budget_ms;
+        if (ping_ms > diag_ping_warn_ms) {
+            LOG(WARNING) << "[GC-DIAG] Ping took " << ping_ms
+                         << "ms, client=" << local_hostname_
+                         << ", cid=" << getClientId().first << "-"
+                         << getClientId().second
+                         << ", tid=" << diag_hb_tid
+                         << ", sent_at_ms=" << diag_send_ms
+                         << ", since_prev_send_ms=" << diag_send_interval_ms
+                         << ", blocked_in=rpc:Ping"
+                         << ", ok=" << static_cast<bool>(ping_result)
+                         << ", since_last_ok_ms="
+                         << (diag_now_ms() - diag_last_success_ms);
+        }
+        if (ping_over_budget) {
+            // 超时就当失败处理，并立刻换掉心跳连接池：
+            // 这条连接很可能还挂着在途请求，继续用只会一路被拖下去。
+            LOG(WARNING) << "[GC-DIAG] Ping over budget: " << ping_ms
+                         << "ms > " << diag_ping_budget_ms
+                         << "ms, client=" << local_hostname_
+                         << ", cid=" << getClientId().first << "-"
+                         << getClientId().second
+                         << ", action=reset_heartbeat_channel";
+            const std::string hb_addr = [this]() {
+                std::lock_guard<std::mutex> lock(leader_switch_mutex_);
+                if (current_master_view_.has_value()) {
+                    return current_master_view_.value().leader_address;
+                }
+                return direct_master_address_;
+            }();
+            if (!hb_addr.empty()) {
+                auto hb_err = heartbeat_client_.Reconnect(hb_addr);
+                if (hb_err != ErrorCode::OK) {
+                    LOG(WARNING) << "heartbeat channel reset failed: "
+                                 << toString(hb_err);
+                }
+            }
+        }
+
+        if (ping_result && !ping_over_budget) {
             // Reset ping failure count
             ping_fail_count = 0;
             last_ping_success_.store(true);
+            diag_last_success_ms = diag_now_ms();
             auto& ping_response = ping_result.value();
             if (ping_response.client_status == ClientStatus::NEED_REMOUNT &&
                 !remount_segment_future.valid()) {
@@ -5025,9 +5174,13 @@ void Client::StorageHeartbeatThreadMain() {
         }
 
         ping_fail_count++;
+        ++diag_fails;
         last_ping_success_.store(false);
         if (ping_fail_count < max_ping_fail_count) {
-            LOG(ERROR) << "Failed to ping master";
+            LOG(ERROR) << "Failed to ping master"
+                       << ", fail_count=" << ping_fail_count
+                       << ", since_last_ok_ms="
+                       << (diag_now_ms() - diag_last_success_ms);
             std::this_thread::sleep_for(
                 std::chrono::milliseconds(fail_ping_interval_ms));
             continue;
@@ -5071,6 +5224,13 @@ void Client::StorageHeartbeatThreadMain() {
                        << " times (non-HA); reconnecting to "
                        << current_master_address;
             auto err = master_client_.Connect(current_master_address);
+            if (err == ErrorCode::OK) {
+                auto hb_err = heartbeat_client_.Connect(current_master_address);
+                if (hb_err != ErrorCode::OK) {
+                    LOG(WARNING) << "heartbeat channel reconnect failed: "
+                                 << toString(hb_err);
+                }
+            }
             if (err != ErrorCode::OK) {
                 LOG(ERROR) << "Reconnect failed to " << current_master_address
                            << ": " << toString(err);

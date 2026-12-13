@@ -1,6 +1,7 @@
 #pragma once
 
 #include <csignal>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -24,6 +25,18 @@
 namespace mooncake {
 
 static const std::string kDefaultMasterAddress = "localhost:50051";
+
+/**
+ * @brief 设置本线程的 master RPC 超时（毫秒），<=0 表示用连接池配置的默认值。
+ *
+ * 供需要「单次操作级预算」的调用方使用：每次 RPC 前用当前剩余预算调用一次，
+ * 该次请求到点即以 RPC_TIMEOUT 返回，不会退回到连接池级别的默认超时。
+ * 与 0005 的 SetTransferTimeoutMs 是同一套机制（线程本地、作用域结束由调用方恢复），
+ * 区别只在覆盖面：这个管 metadata RPC，那个管数据面传输。
+ */
+void SetRpcTimeoutMs(int64_t timeout_ms);
+/** @brief 本线程当前的 RPC 超时（毫秒）；未设置返回 0。 */
+int64_t GetRpcTimeoutMs();
 
 namespace detail {
 
@@ -62,6 +75,28 @@ inline void ApplyRpcTimeoutEnvOverrides(ClientConfig& client_config) {
     }
 }
 
+// 心跳连接池：独立、极小、短超时。
+// 短超时是关键——即使 master 侧异常，心跳线程最多卡 3 秒就返回并重试，
+// 不会像现在这样把整条心跳堵 90 秒导致 client 被判过期。
+inline RpcClientPool::PoolConfig MakeHeartbeatRpcClientPoolConfig() {
+    RpcClientPool::PoolConfig config;
+    ApplyRpcTimeoutEnvOverrides(config.client_config);
+
+    const char* timeout_env = std::getenv("MC_HEARTBEAT_RPC_TIMEOUT_MS");
+    const long long timeout_ms =
+        (timeout_env != nullptr && timeout_env[0] != '\0')
+            ? std::atoll(timeout_env)
+            : 3000;
+    if (timeout_ms > 0) {
+        config.client_config.request_timeout_duration =
+            std::chrono::milliseconds(timeout_ms);
+    }
+    // 心跳本身是 1 次/秒，但超时返回后连接可能仍被在途请求占着，
+    // 2 条连接很快会排满（实测心跳池自己排了 9~13 秒），这里放宽到 8 条。
+    config.max_connection = 8;
+    return config;
+}
+
 inline RpcClientPool::PoolConfig MakeMasterRpcClientPoolConfig() {
     RpcClientPool::PoolConfig config;
     const char* value = std::getenv("MC_RPC_PROTOCOL");
@@ -70,6 +105,27 @@ inline RpcClientPool::PoolConfig MakeMasterRpcClientPoolConfig() {
     }
 
     ApplyRpcTimeoutEnvOverrides(config.client_config);
+
+    // 连接重试预算。默认值（connect_retry_count=3、reconnect_wait_time=1000ms）
+    // 意味着 master 挂掉后一次 RPC 要经历 4 次连接尝试、每次之间固定等 1~1.2s，
+    // 合计约 4.4s 才返回 RPC_FAIL —— 这远超调用方给单次操作的预算（150ms），
+    // 而且这段时间没有任何超时能截断它（connect 本身是秒回的 ECONNREFUSED，
+    // 时间全花在 sleep 上）。允许用环境变量收窄，配合调用方的单飞探活与熔断退避，
+    // 把「发现 master 挂掉」的成本降到毫秒级；恢复时下一次连接尝试即可成功。
+    if (const char* retry_env = std::getenv("MC_RPC_CONNECT_RETRY_COUNT")) {
+        long long retry_count = std::atoll(retry_env);
+        if (retry_count < 0) {
+            retry_count = 0;
+        }
+        config.connect_retry_count = static_cast<uint32_t>(retry_count);
+    }
+    if (const char* wait_env = std::getenv("MC_RPC_RECONNECT_WAIT_MS")) {
+        long long wait_ms = std::atoll(wait_env);
+        if (wait_ms < 0) {
+            wait_ms = 0;
+        }
+        config.reconnect_wait_time = std::chrono::milliseconds(wait_ms);
+    }
     return config;
 }
 
@@ -87,6 +143,18 @@ class MasterClient {
           client_id_(client_id),
           tenant_id_(std::move(tenant_id)),
           metrics_(metrics) {}
+
+    // 心跳专用客户端：独立 io_context 池 + 独立连接池 + 短超时。
+    // 与数据面 batch put/get 完全隔离。
+    struct HeartbeatTag {};
+    MasterClient(HeartbeatTag, const UUID& client_id,
+                 MasterClientMetric* metrics = nullptr,
+                 std::string tenant_id = "default")
+        : client_accessor_(GetStoreHeartbeatIoContextPool(),
+                           detail::MakeHeartbeatRpcClientPoolConfig()),
+          client_id_(client_id),
+          tenant_id_(std::move(tenant_id)),
+          metrics_(metrics) {}
     ~MasterClient();
 
     const std::string& tenant_id() const { return tenant_id_.value(); }
@@ -101,6 +169,9 @@ class MasterClient {
      */
     [[nodiscard]] ErrorCode Connect(
         const std::string& master_addr = kDefaultMasterAddress);
+
+    // 心跳自愈：强制丢弃现有连接池后重连（同地址也会真正重建连接）。
+    [[nodiscard]] ErrorCode Reconnect(const std::string& master_addr);
 
     /**
      * @brief Checks if an object exists

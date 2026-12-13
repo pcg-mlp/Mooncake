@@ -927,6 +927,8 @@ class Client {
     // Core components
     std::shared_ptr<TransferEngine> transfer_engine_;
     MasterClient master_client_;
+    // 心跳专用通道：只有心跳线程用它，数据面再忙也不会影响心跳。
+    MasterClient heartbeat_client_;
     std::unique_ptr<TransferSubmitter> transfer_submitter_;
 
     // Mutex to protect mounted_segments_

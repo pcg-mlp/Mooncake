@@ -58,6 +58,15 @@ class RpcClientPool {
         return client_pool_;
     }
 
+    // 丢弃当前连接池（下次 Connect 会重建）。
+    // 用于心跳超时后的自愈：把可能已经粘死的旧连接换掉，
+    // 否则后续心跳会一直挂在同一条连接上。
+    void Reset() {
+        std::lock_guard<std::shared_mutex> lock(mutex_);
+        client_pool_.reset();
+        address_.clear();
+    }
+
    private:
     mutable std::shared_mutex mutex_;
     coro_io::io_context_pool& io_context_pool_;

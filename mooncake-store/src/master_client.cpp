@@ -19,6 +19,17 @@
 
 namespace mooncake {
 
+namespace {
+// 线程本地 RPC 超时（毫秒）。0 表示不覆盖，用连接池配置里的默认值。
+// 语义与 transfer_task.cpp 的 g_transfer_timeout_ms 一致：调用方按「本次操作剩余
+// 预算」逐次下发，作用域结束由调用方恢复；只影响本线程，不污染其它调用方。
+thread_local int64_t g_rpc_timeout_ms = 0;
+}  // namespace
+
+void SetRpcTimeoutMs(int64_t timeout_ms) { g_rpc_timeout_ms = timeout_ms; }
+
+int64_t GetRpcTimeoutMs() { return g_rpc_timeout_ms; }
+
 template <auto Method>
 struct RpcNameTraits;
 
@@ -342,6 +353,9 @@ struct RpcNameTraits<&WrappedMasterService::PollRemoveAll> {
 template <auto ServiceMethod, typename ReturnType, typename... Args>
 tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc(Args&&... args) {
     auto pool = client_accessor_.GetClientPool();
+    // 在调用线程上读线程本地预算：连接池的 op lambda 可能在别的 io 线程执行，
+    // 那时再读就拿到别人的值了。
+    const int64_t rpc_timeout_ms = GetRpcTimeoutMs();
 
     // Increment RPC counter
     if (metrics_) {
@@ -354,6 +368,27 @@ tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc(Args&&... args) {
             auto ret = co_await pool->send_request(
                 [&](coro_io::client_reuse_hint,
                     coro_rpc::coro_rpc_client& client) {
+                    // [GC-DIAG] 这个 lambda 只在真正从池里拿到空闲连接时才被调用。
+                    // 它和发起点的时间差 = 连接池排队耗时；与 RTT 区分开，
+                    // 就能判断慢在"拿不到连接"还是"master 处理/回包慢"。
+                    const auto pool_wait_ms =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - start_time)
+                            .count();
+                    if (pool_wait_ms > 1000) {
+                        LOG(WARNING)
+                            << "[GC-DIAG] rpc client pool wait: "
+                            << pool_wait_ms << "ms, rpc="
+                            << RpcNameTraits<ServiceMethod>::value;
+                    }
+                    // 调用方给了操作级预算时，把本次 RPC 也压到同一预算内；
+                    // 否则退回连接池默认超时。
+                    if (rpc_timeout_ms > 0) {
+                        return client.send_request<ServiceMethod>(
+                            coro_rpc::request_config_t{
+                                std::chrono::milliseconds(rpc_timeout_ms)},
+                            std::forward<Args>(args)...);
+                    }
                     return client.send_request<ServiceMethod>(
                         std::forward<Args>(args)...);
                 });
@@ -386,6 +421,8 @@ template <auto ServiceMethod, typename ResultType, typename... Args>
 std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc(
     size_t input_size, Args&&... args) {
     auto pool = client_accessor_.GetClientPool();
+    // 同 invoke_rpc：线程本地预算必须在调用线程读取后捕获。
+    const int64_t rpc_timeout_ms = GetRpcTimeoutMs();
 
     // Increment RPC counter
     if (metrics_) {
@@ -399,6 +436,25 @@ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc(
             auto ret = co_await pool->send_request(
                 [&](coro_io::client_reuse_hint,
                     coro_rpc::coro_rpc_client& client) {
+                    // [GC-DIAG] 这个 lambda 只在真正从池里拿到空闲连接时才被调用。
+                    // 它和发起点的时间差 = 连接池排队耗时；与 RTT 区分开，
+                    // 就能判断慢在"拿不到连接"还是"master 处理/回包慢"。
+                    const auto pool_wait_ms =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - start_time)
+                            .count();
+                    if (pool_wait_ms > 1000) {
+                        LOG(WARNING)
+                            << "[GC-DIAG] rpc client pool wait: "
+                            << pool_wait_ms << "ms, rpc="
+                            << RpcNameTraits<ServiceMethod>::value;
+                    }
+                    if (rpc_timeout_ms > 0) {
+                        return client.send_request<ServiceMethod>(
+                            coro_rpc::request_config_t{
+                                std::chrono::milliseconds(rpc_timeout_ms)},
+                            std::forward<Args>(args)...);
+                    }
                     return client.send_request<ServiceMethod>(
                         std::forward<Args>(args)...);
                 });
@@ -434,6 +490,16 @@ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc(
 }
 
 MasterClient::~MasterClient() = default;
+
+ErrorCode MasterClient::Reconnect(const std::string& master_addr) {
+    {
+        MutexLocker lock(&connect_mutex_);
+        client_accessor_.Reset();
+        // 强制下一次 Connect 重建连接池，而不是沿用旧池。
+        client_addr_param_.clear();
+    }
+    return Connect(master_addr);
+}
 
 ErrorCode MasterClient::Connect(const std::string& master_addr) {
     ScopedVLogTimer timer(1, "MasterClient::Connect");

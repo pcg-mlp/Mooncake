@@ -8,6 +8,7 @@
 #include <ylt/util/tl/expected.hpp>
 
 #include "types.h"
+#include "rpc_diag.h"
 #include "utils/scoped_vlog_timer.h"
 
 namespace mooncake {
@@ -43,6 +44,7 @@ auto execute_rpc(std::string_view rpc_name, RpcCallable&& rpc_call,
                  IncReqMetric&& inc_req_metric, IncFailMetric&& inc_fail_metric)
     requires TlExpected<std::invoke_result_t<RpcCallable>>
 {
+    rpc_diag::RpcHandlerScope rpc_diag_scope(rpc_name.data());
     ScopedVLogTimer timer(1, rpc_name.data());
     log_request(timer);
 
