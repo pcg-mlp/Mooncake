@@ -425,7 +425,7 @@ Client::Client(const std::string& local_hostname,
       object_checksum_enabled_(Environ::Get().GetStoreChecksumEnabled()),
       pinned_buffer_pool_(std::make_unique<PinnedBufferPool>()),
       write_thread_pool_(2),
-      task_thread_pool_(4) {
+      task_thread_pool_(32) {
     LOG(INFO) << "client_id=" << client_id_;
     if (!host_id_.empty()) {
         LOG(INFO) << "client_id=" << client_id_ << ", host_id=" << host_id_;
@@ -449,7 +449,7 @@ Client::Client(const std::string& local_hostname,
     }
 }
 
-Client::~Client() {
+void Client::TeardownMountedSegments(std::chrono::milliseconds drain_delay) {
     task_poll_running_ = false;
     if (task_poll_thread_.joinable()) {
         task_poll_thread_.join();
@@ -498,23 +498,45 @@ Client::~Client() {
         graceful_unmount_cleanup_callbacks_.clear();
     }
 
-    // Unmount mounted segments: notify master + local cleanup
-    for (auto& segment : mounted_segments_copy) {
-        auto result =
-            UnmountSegment(reinterpret_cast<void*>(segment.base), segment.size);
+    // Unmount from master first so peers stop routing new reads here, then wait
+    // drain_delay (when provided) before unregistering TransferEngine memory.
+    for (const auto& segment : mounted_segments_copy) {
+        auto result = master_client_.UnmountSegment(segment.id);
         if (!result) {
-            LOG(ERROR) << "Failed to unmount segment in destructor: "
+            LOG(ERROR) << "Failed to unmount segment from master during "
+                          "teardown: "
                        << toString(result.error());
         }
     }
 
-    // Unregister gracefully unmounting segments: master already has timer
-    for (auto& segment : gracefully_unmounting_segments_copy) {
-        int rc = transfer_engine_->unregisterLocalMemory(
-            reinterpret_cast<void*>(segment.base));
-        if (rc != 0 && rc != ERR_ADDRESS_NOT_REGISTERED) {
-            LOG(ERROR) << "Failed to unregister transfer buffer in destructor: "
-                       << rc;
+    const bool has_segments = !mounted_segments_copy.empty() ||
+                              !gracefully_unmounting_segments_copy.empty();
+    if (has_segments && drain_delay.count() > 0) {
+        LOG(INFO) << "Unmounted " << mounted_segments_copy.size()
+                  << " segment(s) from master; sleeping "
+                  << drain_delay.count()
+                  << "ms before releasing TransferEngine memory";
+        std::this_thread::sleep_for(drain_delay);
+    }
+
+    if (transfer_engine_) {
+        for (const auto& segment : mounted_segments_copy) {
+            int rc = transfer_engine_->unregisterLocalMemory(
+                reinterpret_cast<void*>(segment.base));
+            if (rc != 0 && rc != ERR_ADDRESS_NOT_REGISTERED) {
+                LOG(ERROR) << "Failed to unregister transfer buffer during "
+                              "teardown: "
+                           << rc;
+            }
+        }
+        for (const auto& segment : gracefully_unmounting_segments_copy) {
+            int rc = transfer_engine_->unregisterLocalMemory(
+                reinterpret_cast<void*>(segment.base));
+            if (rc != 0 && rc != ERR_ADDRESS_NOT_REGISTERED) {
+                LOG(ERROR) << "Failed to unregister transfer buffer in "
+                              "teardown: "
+                           << rc;
+            }
         }
     }
 
@@ -530,6 +552,10 @@ Client::~Client() {
             entry.second(entry.first);
         }
     }
+}
+
+Client::~Client() {
+    TeardownMountedSegments(std::chrono::milliseconds(0));
 
     {
         // 注销并释放用于 Pre-PutEnd 摘要回读的已注册 scratch 缓冲池
@@ -5225,7 +5251,7 @@ void Client::PollAndDispatchTasks() {
 }
 
 void Client::TaskPollThreadMain() {
-    const auto poll_interval = std::chrono::milliseconds(1000);
+    const auto poll_interval = std::chrono::milliseconds(50);
 
     while (task_poll_running_.load()) {
         PollAndDispatchTasks();

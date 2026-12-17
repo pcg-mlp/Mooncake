@@ -614,7 +614,7 @@ void ResourceTracker::registerInstance(
     instances_.push_back(instance);
 }
 
-void ResourceTracker::cleanupAllResources() {
+void ResourceTracker::cleanupAllResources(bool wait_unmount_drain) {
     // Ensure this runs only once
     bool expected = false;
     if (!cleaned_.compare_exchange_strong(expected, true,
@@ -627,6 +627,12 @@ void ResourceTracker::cleanupAllResources() {
     for (auto &wp : instances_) {
         if (auto sp = wp.lock()) {
             LOG(INFO) << "Cleaning up DistributedObjectStore instance";
+            if (wait_unmount_drain) {
+                if (auto rc = std::dynamic_pointer_cast<RealClient>(sp)) {
+                    rc->tearDownAll_internal(/*wait_unmount_drain=*/true);
+                    continue;
+                }
+            }
             sp->tearDownAll();
         }
     }
@@ -635,7 +641,7 @@ void ResourceTracker::cleanupAllResources() {
 void ResourceTracker::signalHandler(int signal) {
     // Legacy path (kept for compatibility if handlers are ever installed).
     // Prefer dedicated signal thread; avoid doing heavy work here.
-    getInstance().cleanupAllResources();
+    getInstance().cleanupAllResources(/*wait_unmount_drain=*/true);
     struct sigaction sa;
     sa.sa_handler = SIG_DFL;
     sigemptyset(&sa.sa_mask);
@@ -644,7 +650,9 @@ void ResourceTracker::signalHandler(int signal) {
     raise(signal);
 }
 
-void ResourceTracker::exitHandler() { getInstance().cleanupAllResources(); }
+void ResourceTracker::exitHandler() {
+    getInstance().cleanupAllResources(/*wait_unmount_drain=*/false);
+}
 
 void ResourceTracker::startSignalThread() {
     std::call_once(signal_once_, [this]() {
@@ -686,7 +694,8 @@ void ResourceTracker::startSignalThread() {
                 // Perform cleanup in normal thread context
                 LOG(INFO) << "Received signal " << sig
                           << ", cleaning up resources";
-                ResourceTracker::getInstance().cleanupAllResources();
+                ResourceTracker::getInstance().cleanupAllResources(
+                    /*wait_unmount_drain=*/true);
 
                 // Restore default action and re-raise to terminate normally
                 struct sigaction sa;
@@ -1388,7 +1397,8 @@ int RealClient::initAll(const std::string &protocol_,
         initAll_internal(protocol_, device_name, mount_segment_size));
 }
 
-tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
+tl::expected<void, ErrorCode> RealClient::tearDownAll_internal(
+    bool wait_unmount_drain) {
     // Ensure cleanup executes once across destructor/close/signal paths
     bool expected = false;
     if (!closed_.compare_exchange_strong(expected, true,
@@ -1398,12 +1408,18 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
 
     stop_ipc_server();
     stop_dummy_client_monitor();
-    stop_http_server();
 
     if (!client_) {
         // Not initialized or already cleaned; treat as success for idempotence
+        stop_http_server();
         return {};
     }
+
+    if (wait_unmount_drain) {
+        client_->TeardownMountedSegments(std::chrono::seconds(10));
+    }
+
+    stop_http_server();
     if (client_buffer_allocator_ && client_buffer_allocator_->size() > 0 &&
         protocol != "cxl") {
         auto unregister_result = client_->unregisterLocalMemory(

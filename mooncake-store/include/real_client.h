@@ -56,7 +56,7 @@ class ResourceTracker {
     ResourceTracker &operator=(const ResourceTracker &) = delete;
 
     // Cleanup all registered resources
-    void cleanupAllResources();
+    void cleanupAllResources(bool wait_unmount_drain = false);
 
     // Signal handler function
     static void signalHandler(int signal);
@@ -745,7 +745,8 @@ class RealClient : public PyClient {
     std::vector<tl::expected<void, ErrorCode>> batchRemove_internal(
         const std::vector<std::string> &keys, bool force = false);
 
-    tl::expected<void, ErrorCode> tearDownAll_internal();
+    tl::expected<void, ErrorCode> tearDownAll_internal(
+        bool wait_unmount_drain = false);
 
     tl::expected<bool, ErrorCode> isExist_internal(const std::string &key);
 

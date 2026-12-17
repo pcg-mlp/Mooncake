@@ -402,6 +402,9 @@ class Client {
         const UUID& segment_id, uint64_t grace_period_ms = 0,
         std::function<void(const UUID&)> cleanup_callback = {});
 
+    void TeardownMountedSegments(
+        std::chrono::milliseconds drain_delay = std::chrono::milliseconds(0));
+
     /**
      * @brief Registers memory buffer with TransferEngine for data transfer
      * @param addr Memory address to register
@@ -1094,7 +1097,7 @@ class Client {
 
     // Task polling configuration
     static constexpr size_t kTaskBatchSize =
-        16;  // Number of tasks to fetch per poll
+        64;  // Number of tasks to fetch per poll
 
     bool te_initialized_{false};
 
